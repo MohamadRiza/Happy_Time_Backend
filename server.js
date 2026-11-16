@@ -84,6 +84,12 @@ app.use('/api/auth', authLimiter);
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
+// ✅ Block search engine crawlers from indexing product APIs and product uploads
+app.use(['/api/products', '/uploads/products'], (req, res, next) => {
+  res.setHeader('X-Robots-Tag', 'noindex, nofollow, noimageindex, noarchive');
+  next();
+});
+
 // ✅ SERVE STATIC FILES FROM UPLOADS DIRECTORY (Both /uploads and /api/uploads)
 const staticOptions = {
   setHeaders: (res) => {
