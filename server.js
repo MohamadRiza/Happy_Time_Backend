@@ -8,6 +8,7 @@ const morgan = require('morgan');
 const path = require('path'); // ✅ Added path import 
 require('dotenv').config();
 const { scheduleDailyCleanup } = require('./utils/cleanup');
+const { protect, admin } = require('./middleware/auth');
 
 
 // ======================
@@ -126,8 +127,19 @@ app.use('/api/admin', adminOrderRoutes);
 // ✅ NEW INVENTORY ROUTES (QTY CONTROL)
 app.use('/api/admin/inventory', adminInventoryRoutes);
 
-//30days Delete rejected applications
-app.get('/test-cleanup', async (req, res) => {
+// Health check endpoint (uptime monitoring & Nginx / PM2 checks)
+app.get('/api/health', (req, res) => {
+  const dbReady = mongoose.connection.readyState === 1;
+  res.status(dbReady ? 200 : 503).json({
+    success: dbReady,
+    status: dbReady ? 'ok' : 'degraded',
+    dbConnected: dbReady,
+    uptimeSec: Math.round(process.uptime()),
+  });
+});
+
+//30days Delete rejected applications (Admin-only)
+app.get('/test-cleanup', protect, admin, async (req, res) => {
   const { cleanupRejectedApplications } = require('./utils/cleanup');
   try {
     const deletedCount = await cleanupRejectedApplications();
@@ -141,6 +153,7 @@ app.get('/test-cleanup', async (req, res) => {
 const fs = require('fs');
 const uploadDirs = [
   'uploads',
+  'uploads/.tmp',
   'uploads/cvs',
   'uploads/receipts',
   'uploads/products',
@@ -177,24 +190,68 @@ app.use((err, req, res, next) => {
 // ======================
 // DATABASE & SERVER
 // ======================
+mongoose.connection.on('error', (err) => {
+  console.error('⚠️ MongoDB runtime error (auto-recovering):', err?.message || err);
+});
+
+mongoose.connection.on('disconnected', () => {
+  console.warn('⚠️ MongoDB disconnected — Mongoose driver will auto-reconnect');
+});
+
+mongoose.connection.on('reconnected', () => {
+  console.log('✅ MongoDB reconnected successfully');
+});
+
+process.on('unhandledRejection', (reason) => {
+  console.error('⚠️ Unhandled Promise Rejection (kept alive):', reason);
+});
+
+let httpServer;
+
 const startServer = async () => {
   try {
-    await mongoose.connect(process.env.MONGO_URI);
+    await mongoose.connect(process.env.MONGO_URI, {
+      maxPoolSize: 15,
+      minPoolSize: 2,
+      maxIdleTimeMS: 30000,
+      serverSelectionTimeoutMS: 10000,
+      socketTimeoutMS: 45000,
+      heartbeatFrequencyMS: 10000,
+    });
     console.log('✅ MongoDB connected successfully');
 
     const PORT = process.env.PORT || 5000;
-    app.listen(PORT, () => {
+    httpServer = app.listen(PORT, () => {
       console.log(`🚀 Server running on port ${PORT}`);
       console.log(`🌐 Frontend URL: ${FRONTEND_URL}`);
     });
-        // ✅ Start daily cleanup scheduler
+
+    // ✅ Start daily cleanup scheduler
     scheduleDailyCleanup();
     console.log('🧹 Daily cleanup scheduled for 2 AM');
-
   } catch (error) {
     console.error('❌ Database connection failed:', error.message);
     process.exit(1);
   }
 };
+
+const gracefulShutdown = async (signal) => {
+  console.log(`🛑 Received ${signal}, shutting down gracefully...`);
+  if (httpServer) {
+    httpServer.close(async () => {
+      try {
+        await mongoose.connection.close();
+      } finally {
+        process.exit(0);
+      }
+    });
+    setTimeout(() => process.exit(1), 8000).unref();
+  } else {
+    process.exit(0);
+  }
+};
+
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
 
 startServer();

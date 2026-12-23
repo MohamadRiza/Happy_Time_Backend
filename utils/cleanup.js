@@ -6,12 +6,12 @@ const cleanupRejectedApplications = async () => {
   try {
     const thirtyDaysAgo = new Date();
     thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
-    
+
     const result = await Application.deleteMany({
       status: 'rejected',
-      updatedAt: { $lt: thirtyDaysAgo }
+      updatedAt: { $lt: thirtyDaysAgo },
     });
-    
+
     console.log(`🧹 Cleaned up ${result.deletedCount} rejected applications`);
     return result.deletedCount;
   } catch (error) {
@@ -20,24 +20,31 @@ const cleanupRejectedApplications = async () => {
   }
 };
 
-// ✅ Schedule daily cleanup (optional)
+// ✅ Schedule daily cleanup safely (never crashes the server on transient DB errors)
 const scheduleDailyCleanup = () => {
-  // Run cleanup every day at 2 AM
   const now = new Date();
   const nextRun = new Date(now);
   nextRun.setHours(2, 0, 0, 0);
-  
-  if (now > nextRun) {
+
+  if (now >= nextRun) {
     nextRun.setDate(nextRun.getDate() + 1);
   }
-  
-  const delay = nextRun.getTime() - now.getTime();
-  
-  setTimeout(async () => {
-    await cleanupRejectedApplications();
-    // Schedule next run
-    scheduleDailyCleanup();
+
+  const delay = Math.max(1000, nextRun.getTime() - now.getTime());
+
+  const timer = setTimeout(async () => {
+    try {
+      await cleanupRejectedApplications();
+    } catch (err) {
+      console.error('⚠️ Scheduled daily cleanup failed (server kept alive):', err?.message || err);
+    } finally {
+      scheduleDailyCleanup();
+    }
   }, delay);
+
+  if (typeof timer.unref === 'function') {
+    timer.unref();
+  }
 };
 
 module.exports = { cleanupRejectedApplications, scheduleDailyCleanup };

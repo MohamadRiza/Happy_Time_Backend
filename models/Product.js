@@ -105,4 +105,8 @@ const ProductSchema = new mongoose.Schema({
 }, {
   timestamps: true,
 });
+
+ProductSchema.index({ status: 1, createdAt: -1 });
+ProductSchema.index({ status: 1, featured: 1, createdAt: -1 });
+
 module.exports = mongoose.model('Product', ProductSchema);

@@ -13,28 +13,32 @@ const countWords = (str) => {
   return str.trim().split(/\s+/).filter(word => word.length > 0).length;
 };
 
+const escapeRegex = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
 // @desc    Search products
 // @route   GET /api/products/search
 // @access  Public
 router.get('/search', async (req, res) => {
   try {
-    const { q } = req.query;
-    if (!q) {
+    const rawQuery = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    if (!rawQuery) {
       return res.json({ success: true, products: [] });
     }
-    
+    const safeQuery = escapeRegex(rawQuery.slice(0, 60));
+
     const products = await Product.find({
       status: 'active',
       $or: [
-        { title: { $regex: q, $options: 'i' } },
-        { brand: { $regex: q, $options: 'i' } },
-        { description: { $regex: q, $options: 'i' } }
+        { title: { $regex: safeQuery, $options: 'i' } },
+        { brand: { $regex: safeQuery, $options: 'i' } },
+        { description: { $regex: safeQuery, $options: 'i' } }
       ]
     })
     .select('title brand images price gender')
     .limit(10)
-    .sort({ createdAt: -1 });
-    
+    .sort({ createdAt: -1 })
+    .lean();
+
     res.json({ success: true, products });
   } catch (err) {
     console.error('Search error:', err);
@@ -42,9 +46,33 @@ router.get('/search', async (req, res) => {
   }
 });
 
-// Multer configuration
+// Multer configuration — stream to temp disk directory instead of RAM (prevents VPS OOM crashes)
 // Accepts: images (up to 15), videos (up to 2), colorImage_0..colorImage_19 (one per color)
-const storage = multer.memoryStorage();
+const tempUploadDir = path.join(__dirname, '..', 'uploads', '.tmp');
+if (!fs.existsSync(tempUploadDir)) {
+  fs.mkdirSync(tempUploadDir, { recursive: true });
+}
+const storage = multer.diskStorage({
+  destination: (req, file, cb) => {
+    cb(null, tempUploadDir);
+  },
+  filename: (req, file, cb) => {
+    const ext = path.extname(file.originalname).toLowerCase();
+    cb(null, `tmp-${Date.now()}-${Math.round(Math.random() * 1e9)}${ext}`);
+  }
+});
+
+const cleanupTempFiles = (filesObj) => {
+  if (!filesObj || typeof filesObj !== 'object') return;
+  Object.values(filesObj).forEach((fileList) => {
+    if (!Array.isArray(fileList)) return;
+    fileList.forEach((f) => {
+      if (f?.path && fs.existsSync(f.path)) {
+        fs.promises.unlink(f.path).catch(() => {});
+      }
+    });
+  });
+};
 const upload = multer({
   storage: storage,
   limits: {
@@ -62,6 +90,7 @@ const upload = multer({
 
 // Multer error handler
 const handleMulterError = (err, req, res, next) => {
+  cleanupTempFiles(req.files);
   if (err instanceof multer.MulterError) {
     if (err.code === 'LIMIT_FILE_SIZE') {
       return res.status(400).json({
@@ -212,7 +241,22 @@ const saveLocalFile = async (file, subfolder) => {
     const filename = `${sanitizedBase}-${uniqueSuffix}${ext}`;
     const fullPath = path.join(targetDir, filename);
 
-    await fs.promises.writeFile(fullPath, file.buffer);
+    if (file.path) {
+      try {
+        await fs.promises.rename(file.path, fullPath);
+      } catch (renameErr) {
+        if (renameErr.code === 'EXDEV') {
+          await fs.promises.copyFile(file.path, fullPath);
+          await fs.promises.unlink(file.path).catch(() => {});
+        } else {
+          throw renameErr;
+        }
+      }
+    } else if (file.buffer) {
+      await fs.promises.writeFile(fullPath, file.buffer);
+    } else {
+      throw new Error('Missing file payload');
+    }
 
     // Return standard root-relative web path
     return `/uploads/${subfolder}/${filename}`;
@@ -241,7 +285,8 @@ const deleteLocalFile = (fileUrl) => {
 // Public routes
 router.get('/', async (req, res) => {
   try {
-    const products = await Product.find({ status: 'active' }).sort({ createdAt: -1 });
+    const products = await Product.find({ status: 'active' }).sort({ createdAt: -1 }).lean();
+    res.setHeader('Cache-Control', 'public, max-age=15, stale-while-revalidate=60');
     res.json({ success: true, products });
   } catch (err) {
     console.error('Fetch public products error:', err);
@@ -251,10 +296,11 @@ router.get('/', async (req, res) => {
 
 router.get('/featured', async (req, res) => {
   try {
-    const products = await Product.find({ 
-      status: 'active', 
-      featured: true 
-    }).sort({ createdAt: -1 }).limit(6);
+    const products = await Product.find({
+      status: 'active',
+      featured: true
+    }).sort({ createdAt: -1 }).limit(6).lean();
+    res.setHeader('Cache-Control', 'public, max-age=15, stale-while-revalidate=60');
     res.json({ success: true, products });
   } catch (err) {
     console.error('Fetch featured products error:', err);
@@ -422,6 +468,8 @@ router.post(
         return res.status(400).json({ success: false, message: err.message });
       }
       res.status(500).json({ success: false, message: 'Server error' });
+    } finally {
+      cleanupTempFiles(req.files);
     }
   }
 );
@@ -570,6 +618,8 @@ router.put(
         return res.status(400).json({ success: false, message: err.message });
       }
       res.status(500).json({ success: false, message: 'Server error' });
+    } finally {
+      cleanupTempFiles(req.files);
     }
   }
 );
